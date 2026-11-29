@@ -6,7 +6,7 @@ En webbapp för att göra egna ringsignaler och meddelandesignaler på iPhone.
 
 Ljud från Röstmemon: öppna inspelningen, tryck på dela-knappen, välj *Spara i Filer* och välj sedan filen i Pling.
 
-1. Välj en ljudfil (WAV, MP3 eller M4A).
+1. Spela in direkt i appen eller välj en ljudfil (WAV, MP3, M4A eller AIFF).
 2. Trimma med handtagen på vågformen och finjustera i de inzoomade rutorna för start och slut (±50 ms, snäpper till nollgenomgång).
 3. Lägg på effekter. Varje inställning är ett fast värde tills du trycker på kurvknappen – då ritar du en kurva för hur värdet ändras över klippet.
 4. Exportera. Spara WAV-filen i Filer, tryck på dela-knappen och välj *Använd som ringsignal*. Max 30 sekunder.

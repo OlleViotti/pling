@@ -105,6 +105,17 @@ input[type=range]::-moz-range-thumb{width:22px;height:22px;border-radius:11px;ba
 .danger{color:var(--red)!important;border-color:var(--red)!important}
 #toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom));transform:translate(-50%,20px);background:var(--text);color:var(--bg);padding:10px 16px;border-radius:12px;font-weight:500;opacity:0;transition:all .2s;pointer-events:none;z-index:20;max-width:90vw;text-align:center}
 #toast.show{opacity:1;transform:translate(-50%,0)}
+#busy{position:fixed;inset:0;background:rgba(5,5,8,.6);display:flex;align-items:center;justify-content:center;z-index:30}
+.busybox{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 22px;display:flex;align-items:center;gap:14px;font-weight:600}
+.spin{width:24px;height:24px;border-radius:12px;border:3px solid var(--line);border-top-color:var(--accent);animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.recbtn{width:88px;height:88px;border-radius:44px;background:var(--red);align-self:center;display:flex;align-items:center;justify-content:center;border:4px solid var(--text)}
+.recbtn i{display:block;width:28px;height:28px;border-radius:14px;background:var(--text)}
+.recbtn.on i{border-radius:6px}
+.rectime{font:700 40px 'Space Grotesk',sans-serif;text-align:center}
+#meter{height:40px;border-radius:8px;background:var(--bg)}
+.srcbtn{display:flex;align-items:center;gap:14px;min-height:64px;padding:0 16px;border-radius:14px;background:var(--bg);border:1px solid var(--line);text-align:left;font-weight:600;font-size:16px}
+.srcbtn small{display:block;font-weight:400;font-size:13px;color:var(--muted)}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -118,8 +129,8 @@ input[type=range]::-moz-range-thumb{width:22px;height:22px;border-radius:11px;ba
 
   <section class="card empty" id="empty">
     <h1>Gör en egen signal</h1>
-    <div class="hint">Välj en ljudfil (WAV, MP3 eller M4A), klipp den till max 30 sekunder och skruva på effekterna.</div>
-    <button class="big" id="pickBig">Välj ljudfil</button>
+    <div class="hint">Spela in ett ljud eller välj en fil, klipp den till max 30 sekunder och skruva på effekterna.</div>
+    <button class="big" id="pickBig">Lägg till ljud</button>
   </section>
 
   <div id="editor" hidden style="display:flex;flex-direction:column;gap:18px">
@@ -127,7 +138,7 @@ input[type=range]::-moz-range-thumb{width:22px;height:22px;border-radius:11px;ba
       <button class="play" id="play" aria-label="Spela i loop"></button>
       <div style="flex-grow:1;min-width:0">
         <button class="fname" id="fname"></button>
-        <div class="hint">Spelar i loop · tryck på filnamnet för att byta fil</div>
+        <div class="hint">Spelar i loop · tryck på namnet för att byta ljud</div>
       </div>
     </section>
 
@@ -167,9 +178,10 @@ input[type=range]::-moz-range-thumb{width:22px;height:22px;border-radius:11px;ba
     </section>
   </div>
 </div>
-<input type="file" id="file" accept="audio/*,.wav,.mp3,.m4a,.aac,.aif,.aiff" hidden>
+<input type="file" id="file" accept=".wav,.mp3,.m4a,.aac,.aif,.aiff,.caf,audio/wav,audio/x-wav,audio/mpeg,audio/mp4,audio/x-m4a,audio/aac,audio/aiff" hidden>
 <div id="sheetbg" hidden><div class="sheet" id="sheet" role="dialog" aria-modal="true"></div></div>
 <div id="toast" role="status"></div>
+<div id="busy" hidden><div class="busybox"><div class="spin"></div><span id="busyText">Läser in…</span></div></div>
 
 <script>
 'use strict';
@@ -435,16 +447,19 @@ function peaks(a, bins) {
 }
 
 /* ============ Rendering i bakgrunden + uppspelning ============ */
-let rendering = false, dirty = false;
+let rendering = false, dirty = false, renderWaiters = [];
 function schedule() { dirty = true; if (!rendering && buf) runRender(); }
+function whenRendered() { return (rendering || dirty) ? new Promise(r => renderWaiters.push(r)) : Promise.resolve(); }
 async function runRender() {
   rendering = true;
   while (dirty) {
     dirty = false;
     try { swap(await renderClip()); }
     catch (e) { console.error(e); toast('Kunde inte rendera: ' + e.message); }
+    if (dirty) await new Promise(r => setTimeout(r, 40)); // samla ihop snabba ändringar
   }
   rendering = false;
+  renderWaiters.splice(0).forEach(r => r());
 }
 function swap(out) {
   const pos = curPos();
@@ -493,28 +508,40 @@ function undo() {
 }
 
 /* ============ Fil ============ */
+function busy(text) { $('#busyText').textContent = text; $('#busy').hidden = false; }
+function unbusy() { $('#busy').hidden = true; }
 async function loadFile(f) {
   ensureCtx();
+  busy('Läser in ' + f.name + '…');
+  await new Promise(r => setTimeout(r, 30)); // låt indikatorn synas innan avkodningen
   let decoded;
   try { decoded = await ctx.decodeAudioData(await f.arrayBuffer()); }
-  catch (e) { toast('Kunde inte läsa filen – prova WAV, MP3 eller M4A'); return; }
+  catch (e) { unbusy(); toast('Kunde inte läsa filen – prova WAV, MP3 eller M4A'); return; }
   if (playing) togglePlay();
   buf = decoded; mono = buf.getChannelData(0); overview = peaks(mono, 1200);
   baseName = f.name.replace(/\.[^.]+$/, '') || 'pling';
   st.trim = { start: 0, end: Math.min(buf.duration, 20) };
   $('#empty').hidden = true; $('#editor').hidden = false; $('#export').disabled = false;
   $('#fname').textContent = f.name;
-  hist = []; syncAll(); commit(); schedule();
-  if (buf.duration > 30) toast('Klippet är satt till 20 s – dra handtagen för att välja del');
+  hist = []; syncAll(); commit();
+  busy('Förbereder ljudet…');
+  schedule(); await whenRendered(); unbusy();
+  if (buf.duration > 30) toast('Klippet är satt till 20 s – dra handtagen för att välja del (max 30 s)');
 }
 
 /* ============ Trimning ============ */
-const MINLEN = 0.05;
-function setTrim(side, t) {
+const MINLEN = 0.05, MAXLEN = 30;
+// render = false medan man drar; ljudet byggs om först när man släpper.
+function setTrim(side, t, render = true) {
   const D = buf.duration;
-  if (side === 'start') st.trim.start = clamp(t, 0, st.trim.end - MINLEN);
-  else st.trim.end = clamp(t, st.trim.start + MINLEN, D);
-  updTrimUI(); schedule();
+  if (side === 'start') {
+    st.trim.start = clamp(t, 0, st.trim.end - MINLEN);
+    st.trim.end = Math.min(st.trim.end, st.trim.start + MAXLEN);
+  } else {
+    st.trim.end = clamp(t, st.trim.start + MINLEN, D);
+    st.trim.start = Math.max(st.trim.start, st.trim.end - MAXLEN);
+  }
+  updTrimUI(); if (render) schedule();
 }
 function snapZero(t) {
   const sr = buf.sampleRate, idx = Math.round(t * sr), maxK = Math.floor(sr * 0.002);
@@ -747,15 +774,15 @@ function setupWave() {
     else mode = px < xs ? 'start' : 'end';
     startX = px; t0 = st.trim.start; t1 = st.trim.end;
     c.setPointerCapture(e.pointerId);
-    if (mode !== 'move') setTrim(mode, px / r.width * D);
+    if (mode !== 'move') setTrim(mode, px / r.width * D, false);
   });
   c.addEventListener('pointermove', e => {
     if (!mode) return;
     const r = c.getBoundingClientRect(), D = buf.duration, px = e.clientX - r.left;
     if (mode === 'move') {
       const len = t1 - t0, ns = clamp(t0 + (px - startX) / r.width * D, 0, D - len);
-      st.trim.start = ns; st.trim.end = ns + len; updTrimUI(); schedule();
-    } else setTrim(mode, px / r.width * D);
+      st.trim.start = ns; st.trim.end = ns + len; updTrimUI();
+    } else setTrim(mode, px / r.width * D, false);
   });
   const up = () => { if (!mode) return; if (mode === 'move') { snapSide('start'); snapSide('end'); } else snapSide(mode); mode = null; commit(); };
   c.addEventListener('pointerup', up); c.addEventListener('pointercancel', up);
@@ -766,7 +793,7 @@ function setupZoom(c, side) {
   c.addEventListener('pointermove', e => {
     if (sx == null) return;
     const w = c.getBoundingClientRect().width;
-    setTrim(side, t0 - (e.clientX - sx) / w * ZWIN);
+    setTrim(side, t0 - (e.clientX - sx) / w * ZWIN, false);
   });
   const up = () => { if (sx == null) return; sx = null; snapSide(side); commit(); };
   c.addEventListener('pointerup', up); c.addEventListener('pointercancel', up);
@@ -835,7 +862,8 @@ function openSheet(...kids) {
   $('#sheetbg').hidden = false;
   const inp = s.querySelector('input[type=text]'); if (inp) setTimeout(() => inp.focus(), 50);
 }
-function closeSheet() { $('#sheetbg').hidden = true; }
+let sheetCleanup = null;
+function closeSheet() { $('#sheetbg').hidden = true; if (sheetCleanup) { const f = sheetCleanup; sheetCleanup = null; f(); } }
 function chk(label, small, checked) {
   const i = h('input', { type: 'checkbox' }); i.checked = checked;
   return { i, el: h('label', { class: 'chk' }, i, h('div', {}, h('div', { text: label, style: 'font-weight:500' }), h('small', { text: small }))) };
@@ -874,6 +902,82 @@ function openManage(idx) {
       h('button', { class: 'danger', text: 'Ta bort', onclick: () => { list.splice(idx, 1); savePresets(list); buildPresets(); closeSheet(); toast('Borttaget'); } }),
       h('button', { class: 'primary', text: 'Spara namn', onclick: () => { const n = name.value.trim(); if (!n) return; list[idx].name = n; savePresets(list); buildPresets(); closeSheet(); } })),
     h('button', { class: 'ghost', style: 'height:44px', text: 'Avbryt', onclick: closeSheet }));
+}
+
+/* ============ Lägg till ljud: fil eller inspelning ============ */
+const ICON_MIC = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>';
+const ICON_FILE = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6v18h12V7z"/><path d="M14 3v4h4"/></svg>';
+function srcBtn(icon, title, sub, onclick) {
+  return h('button', { class: 'srcbtn', onclick }, h('span', { html: icon, style: 'color:var(--accent);display:flex' }), h('span', {}, title, h('small', { text: sub })));
+}
+function openSource() {
+  openSheet(
+    h('h2', { text: 'Lägg till ljud' }),
+    srcBtn(ICON_MIC, 'Spela in', 'Med telefonens mikrofon, upp till 60 s', () => { closeSheet(); openRecorder(); }),
+    srcBtn(ICON_FILE, 'Välj fil', 'WAV, MP3, M4A eller AIFF – t.ex. från Röstmemon', () => { closeSheet(); $('#file').click(); }),
+    h('button', { class: 'ghost', style: 'height:44px', text: 'Avbryt', onclick: closeSheet }));
+}
+const REC_MAX = 60;
+async function openRecorder() {
+  if (!navigator.mediaDevices || !window.MediaRecorder) { toast('Inspelning stöds inte i den här webbläsaren'); return; }
+  if (playing) togglePlay();
+  ensureCtx();
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } }); }
+  catch (e) { toast('Fick inte använda mikrofonen'); return; }
+  try { if (navigator.audioSession) navigator.audioSession.type = 'play-and-record'; } catch (e) {}
+  const an = ctx.createAnalyser(); an.fftSize = 1024;
+  const msrc = ctx.createMediaStreamSource(stream); msrc.connect(an);
+  const mime = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'].find(t => MediaRecorder.isTypeSupported(t)) || '';
+  let rec = null, chunks = [], t0 = 0, raf = 0, done = false;
+  const time = h('div', { class: 'rectime', text: '0,0 s' });
+  const meter = h('canvas', { id: 'meter', 'aria-hidden': 'true' });
+  const btn = h('button', { class: 'recbtn', 'aria-label': 'Starta inspelning' }, h('i'));
+  const status = h('div', { class: 'hint', style: 'text-align:center', text: 'Tryck på den röda knappen för att börja' });
+  const level = new Float32Array(an.fftSize);
+  const cleanup = () => {
+    done = true; cancelAnimationFrame(raf);
+    if (rec && rec.state !== 'inactive') { rec.onstop = null; rec.stop(); }
+    stream.getTracks().forEach(t => t.stop()); msrc.disconnect();
+    try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+  };
+  const tick = () => {
+    if (done) return;
+    an.getFloatTimeDomainData(level);
+    let rms = 0; for (const v of level) rms += v * v; rms = Math.sqrt(rms / level.length);
+    const { g, w, h: H } = fit(meter); g.clearRect(0, 0, w, H);
+    const lv = clamp(Math.log10(rms + 1e-5) / 3 + 1.2, 0, 1); // ungefär −60…0 dBFS
+    g.fillStyle = lv > 0.95 ? '#FF6B5B' : '#FFB547'; g.fillRect(0, 0, lv * w, H);
+    if (rec && rec.state === 'recording') {
+      const el = (performance.now() - t0) / 1000;
+      time.textContent = dec(el, 1) + ' s';
+      if (el >= REC_MAX) stop();
+    }
+    raf = requestAnimationFrame(tick);
+  };
+  const start = () => {
+    chunks = [];
+    rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+    rec.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+    rec.onstop = finish;
+    rec.start(250); t0 = performance.now();
+    btn.classList.add('on'); btn.setAttribute('aria-label', 'Stoppa inspelning');
+    status.textContent = 'Spelar in – tryck igen för att stoppa (max ' + REC_MAX + ' s)';
+  };
+  const stop = () => { if (rec && rec.state === 'recording') rec.stop(); };
+  async function finish() {
+    const type = rec.mimeType || mime || 'audio/mp4';
+    const ext = type.includes('webm') ? 'webm' : 'm4a';
+    const d = new Date(), pad = n => String(n).padStart(2, '0');
+    const file = new File([new Blob(chunks, { type })], `Inspelning ${pad(d.getHours())}.${pad(d.getMinutes())}.${ext}`, { type });
+    sheetCleanup = null; cleanup(); $('#sheetbg').hidden = true;
+    await loadFile(file);
+  }
+  btn.onclick = () => { if (rec && rec.state === 'recording') stop(); else start(); };
+  sheetCleanup = cleanup;
+  openSheet(h('h2', { text: 'Spela in' }), time, meter, btn, status,
+    h('button', { class: 'ghost', style: 'height:44px', text: 'Avbryt', onclick: closeSheet }));
+  raf = requestAnimationFrame(tick);
 }
 
 /* ============ Slumpa ============ */
@@ -934,8 +1038,7 @@ async function doExport() {
 /* ============ Start ============ */
 function init() {
   $('#play').innerHTML = ICON_PLAY;
-  const pick = () => $('#file').click();
-  $('#pickBig').onclick = pick; $('#fname').onclick = pick;
+  $('#pickBig').onclick = openSource; $('#fname').onclick = openSource;
   $('#file').onchange = e => { const f = e.target.files[0]; if (f) loadFile(f); e.target.value = ''; };
   $('#play').onclick = togglePlay;
   $('#undo').onclick = undo;

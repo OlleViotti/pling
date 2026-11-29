@@ -144,7 +144,8 @@ input[type=range]::-moz-range-thumb{width:22px;height:22px;border-radius:11px;ba
 
     <section style="display:flex;flex-direction:column;gap:8px">
       <div class="row" style="justify-content:space-between"><div class="label">Klipp</div><div class="dur" id="dur"></div></div>
-      <canvas id="wave" aria-label="Vågform. Dra i handtagen för att trimma, dra i mitten för att flytta klippet."></canvas>
+      <canvas id="wave" aria-label="Vågform. Tryck eller dra för att lyssna, dra i de orange handtagen för att trimma."></canvas>
+      <div class="hint" style="margin-top:-2px">Tryck eller dra i vågformen för att lyssna var som helst. Dra i de orange handtagen för att trimma.</div>
       <div class="zooms">
         <div class="card zoom">
           <div class="row" style="justify-content:space-between"><span class="label" style="letter-spacing:0">Start</span><span class="zt" id="tStart"></span></div>
@@ -290,7 +291,8 @@ function mergeFx(saved) {
 let st = { trim: { start: 0, end: 0 }, fadeIn: 0.02, fadeOut: 0.3, normalize: true, fx: defaultFx() };
 const ui = { open: null, cards: {}, lanes: [], drag: null };
 let ctx = null, buf = null, mono = null, overview = null, baseName = 'pling';
-let rendered = null, renderedPeaks = null, srcNode = null, playing = false, startAt = 0;
+let rendered = null, renderedPeaks = null;
+let play = null, cursor = null; // play: pågående uppspelning; cursor: markörens tid i filen när det är pausat
 
 /* ============ Ljudmotor: förbehandling i JS ============ */
 function readFrac(a, x) {
@@ -462,12 +464,12 @@ async function runRender() {
   renderWaiters.splice(0).forEach(r => r());
 }
 function swap(out) {
-  const pos = curPos();
+  const ft = curFileTime();
   rendered = out;
   const m = new Float32Array(out.length); const ch = out.numberOfChannels;
   for (let c = 0; c < ch; c++) { const d = out.getChannelData(c); for (let i = 0; i < d.length; i++) m[i] += d[i] / ch; }
   renderedPeaks = peaks(m, 400);
-  if (playing) { stopSrc(); startSrc(Math.min(pos || 0, out.duration - 0.001)); }
+  if (play) startPlayAt(ft);
 }
 function ensureCtx() {
   if (!ctx) {
@@ -476,22 +478,74 @@ function ensureCtx() {
   }
   if (ctx.state === 'suspended') ctx.resume();
 }
-function startSrc(offset) {
-  srcNode = ctx.createBufferSource(); srcNode.buffer = rendered; srcNode.loop = true;
-  srcNode.connect(ctx.destination); srcNode.start(0, offset);
-  startAt = ctx.currentTime - offset;
+/* Uppspelning. Inom klippet spelas det bearbetade ljudet i loop. Utanför klippet
+   spelas originalfilen; startar man före klippet går den över i loopen exakt vid starten. */
+function clipSrc(when, off) {
+  const n = ctx.createBufferSource(); n.buffer = rendered; n.loop = true;
+  n.connect(ctx.destination); n.start(when, off); return n;
 }
-function stopSrc() { if (srcNode) { try { srcNode.stop(); } catch (e) {} srcNode.disconnect(); srcNode = null; } }
+function stopPlay() {
+  if (!play) return;
+  for (const n of [play.raw, play.clip]) if (n) { n.onended = null; try { n.stop(); } catch (e) {} n.disconnect(); }
+  play = null;
+}
+function startPlayAt(ft) {
+  stopPlay();
+  if (!rendered || !buf) return;
+  const now = ctx.currentTime + 0.01, { start, end } = st.trim, rev = st.fx.rev.on, dur = rendered.duration;
+  ft = clamp(ft, 0, buf.duration - 0.001);
+  play = {};
+  if (ft >= start && ft < end) {
+    const off = clamp(rev ? end - ft : ft - start, 0, dur - 0.001);
+    play.clip = clipSrc(now, off); play.clipOn = now; play.clip0 = now - off;
+  } else {
+    const raw = ctx.createBufferSource(); raw.buffer = buf; raw.connect(ctx.destination);
+    raw.start(now, ft); play.raw = raw; play.raw0 = now; play.rawT = ft;
+    if (ft < start) {
+      const at = now + (start - ft); raw.stop(at);
+      play.clip = clipSrc(at, 0); play.clipOn = at; play.clip0 = at;
+    } else {
+      raw.onended = () => { if (play && play.raw === raw) { play = null; cursor = null; updPlayBtn(); } };
+    }
+  }
+  updPlayBtn();
+}
+// Var i filen uppspelningen (eller den pausade markören) är just nu.
+function curFileTime() {
+  if (!play) return cursor;
+  const now = ctx.currentTime;
+  if (play.clip && now >= play.clipOn) {
+    const d = rendered.duration, pos = ((now - play.clip0) % d + d) % d;
+    return st.fx.rev.on ? st.trim.end - pos : st.trim.start + pos;
+  }
+  if (play.raw) return Math.min(buf.duration, play.rawT + Math.max(0, now - play.raw0));
+  return null;
+}
+// Position i det bearbetade klippet (för kurvorna), eller null utanför klippet.
 function curPos() {
-  if (!playing || !rendered || !ctx) return null;
-  const d = rendered.duration; return ((ctx.currentTime - startAt) % d + d) % d;
+  const ft = curFileTime();
+  if (ft == null || !rendered || ft < st.trim.start || ft > st.trim.end) return null;
+  return clamp(st.fx.rev.on ? st.trim.end - ft : ft - st.trim.start, 0, rendered.duration);
+}
+function updPlayBtn() {
+  $('#play').innerHTML = play ? ICON_PAUSE : ICON_PLAY;
+  $('#play').setAttribute('aria-label', play ? 'Pausa' : 'Spela');
 }
 function togglePlay() {
   ensureCtx();
-  if (playing) { stopSrc(); playing = false; }
-  else if (rendered) { startSrc(0); playing = true; }
-  $('#play').innerHTML = playing ? ICON_PAUSE : ICON_PLAY;
-  $('#play').setAttribute('aria-label', playing ? 'Pausa' : 'Spela i loop');
+  if (play) { cursor = curFileTime(); stopPlay(); }
+  else if (rendered) {
+    const c = cursor;
+    startPlayAt(c != null && c < buf.duration - 0.01 ? c : st.trim.start);
+  }
+  updPlayBtn();
+}
+let seekRaf = 0, seekFt = 0;
+function seekTo(ft) {
+  ft = clamp(ft, 0, buf.duration);
+  if (!play) { cursor = ft; return; }
+  seekFt = ft;
+  if (!seekRaf) seekRaf = requestAnimationFrame(() => { seekRaf = 0; startPlayAt(seekFt); });
 }
 
 /* ============ Ångra ============ */
@@ -517,7 +571,7 @@ async function loadFile(f) {
   let decoded;
   try { decoded = await ctx.decodeAudioData(await f.arrayBuffer()); }
   catch (e) { unbusy(); toast('Kunde inte läsa filen – prova WAV, MP3 eller M4A'); return; }
-  if (playing) togglePlay();
+  stopPlay(); cursor = null; updPlayBtn();
   buf = decoded; mono = buf.getChannelData(0); overview = peaks(mono, 1200);
   baseName = f.name.replace(/\.[^.]+$/, '') || 'pling';
   st.trim = { start: 0, end: Math.min(buf.duration, 20) };
@@ -526,11 +580,11 @@ async function loadFile(f) {
   hist = []; syncAll(); commit();
   busy('Förbereder ljudet…');
   schedule(); await whenRendered(); unbusy();
-  if (buf.duration > 30) toast('Klippet är satt till 20 s – dra handtagen för att välja del (max 30 s)');
+  if (buf.duration > 30) toast('Klippet är satt till 20 s – dra i handtagen för att välja del');
 }
 
 /* ============ Trimning ============ */
-const MINLEN = 0.05, MAXLEN = 30;
+const MINLEN = 0.05, MAXLEN = 60; // ringsignaler får vara max 30 s, men man får klippa längre
 // render = false medan man drar; ljudet byggs om först när man släpper.
 function setTrim(side, t, render = true) {
   const D = buf.duration;
@@ -580,11 +634,8 @@ function drawWave() {
   g.fillStyle = 'rgba(18,17,23,0.55)'; g.fillRect(0, 0, x0, H); g.fillRect(x1, 0, w - x1, H);
   const accent = '#FFB547';
   for (const x of [x0, x1]) { g.fillStyle = accent; g.fillRect(x - 2, 0, 4, H); roundRect(g, x - 9, H / 2 - 16, 18, 32, 6); g.fill(); }
-  const pos = curPos();
-  if (pos != null) {
-    const t = st.fx.rev.on ? st.trim.end - pos : st.trim.start + pos;
-    g.fillStyle = '#F4F2EE'; g.fillRect(t / D * w - 1, 0, 2, H);
-  }
+  const ft = curFileTime();
+  if (ft != null) { g.fillStyle = '#F4F2EE'; g.fillRect(ft / D * w - 1, 0, 2, H); }
 }
 function roundRect(g, x, y, w, h, r) { g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
 const ZWIN = 0.1;
@@ -763,28 +814,24 @@ function laneUp() { if (ui.drag) { ui.drag = null; commit(); } }
 
 /* ============ Huvudvågform och zoom-interaktion ============ */
 function setupWave() {
-  const c = $('#wave'); let mode = null, startX = 0, t0 = 0, t1 = 0;
+  // Dra i ett orange handtag = trimma. Tryck eller dra någon annanstans = flytta uppspelningen dit.
+  const c = $('#wave'); let mode = null;
   c.addEventListener('pointerdown', e => {
     if (!buf) return;
+    ensureCtx();
     const r = c.getBoundingClientRect(), D = buf.duration, px = e.clientX - r.left;
-    const xs = st.trim.start / D * r.width, xe = st.trim.end / D * r.width;
-    const ds = Math.abs(px - xs), de = Math.abs(px - xe);
-    if (Math.min(ds, de) < 26) mode = ds <= de ? 'start' : 'end';
-    else if (px > xs && px < xe) mode = 'move';
-    else mode = px < xs ? 'start' : 'end';
-    startX = px; t0 = st.trim.start; t1 = st.trim.end;
+    const ds = Math.abs(px - st.trim.start / D * r.width), de = Math.abs(px - st.trim.end / D * r.width);
     c.setPointerCapture(e.pointerId);
-    if (mode !== 'move') setTrim(mode, px / r.width * D, false);
+    if (Math.min(ds, de) < 22) mode = ds <= de ? 'start' : 'end';
+    else { mode = 'seek'; seekTo(px / r.width * D); }
   });
   c.addEventListener('pointermove', e => {
     if (!mode) return;
-    const r = c.getBoundingClientRect(), D = buf.duration, px = e.clientX - r.left;
-    if (mode === 'move') {
-      const len = t1 - t0, ns = clamp(t0 + (px - startX) / r.width * D, 0, D - len);
-      st.trim.start = ns; st.trim.end = ns + len; updTrimUI();
-    } else setTrim(mode, px / r.width * D, false);
+    const r = c.getBoundingClientRect(), D = buf.duration, px = clamp(e.clientX - r.left, 0, r.width);
+    if (mode === 'seek') seekTo(px / r.width * D);
+    else setTrim(mode, px / r.width * D, false);
   });
-  const up = () => { if (!mode) return; if (mode === 'move') { snapSide('start'); snapSide('end'); } else snapSide(mode); mode = null; commit(); };
+  const up = () => { if (!mode) return; if (mode !== 'seek') { snapSide(mode); commit(); } mode = null; };
   c.addEventListener('pointerup', up); c.addEventListener('pointercancel', up);
 }
 function setupZoom(c, side) {
@@ -918,29 +965,40 @@ function openSource() {
     h('button', { class: 'ghost', style: 'height:44px', text: 'Avbryt', onclick: closeSheet }));
 }
 const REC_MAX = 60;
-async function openRecorder() {
-  if (!navigator.mediaDevices || !window.MediaRecorder) { toast('Inspelning stöds inte i den här webbläsaren'); return; }
-  if (playing) togglePlay();
+function micError(e) {
+  if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError'))
+    return 'Mikrofonen är blockerad för den här sidan. Tryck på aA (eller sidinställningar) i adressfältet → Webbplatsinställningar → Mikrofon → Fråga eller Tillåt, och tryck sedan på den röda knappen igen.';
+  if (e && e.name === 'NotFoundError') return 'Hittar ingen mikrofon.';
+  return 'Kunde inte starta mikrofonen' + (e && e.message ? ': ' + e.message : '.');
+}
+function openRecorder() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) { toast('Inspelning stöds inte i den här webbläsaren'); return; }
+  if (play) togglePlay();
   ensureCtx();
-  let stream;
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } }); }
-  catch (e) { toast('Fick inte använda mikrofonen'); return; }
-  try { if (navigator.audioSession) navigator.audioSession.type = 'play-and-record'; } catch (e) {}
-  const an = ctx.createAnalyser(); an.fftSize = 1024;
-  const msrc = ctx.createMediaStreamSource(stream); msrc.connect(an);
-  const mime = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'].find(t => MediaRecorder.isTypeSupported(t)) || '';
-  let rec = null, chunks = [], t0 = 0, raf = 0, done = false;
+  let stream = null, an = null, msrc = null, rec = null, chunks = [], t0 = 0, raf = 0, done = false, mime = '';
   const time = h('div', { class: 'rectime', text: '0,0 s' });
   const meter = h('canvas', { id: 'meter', 'aria-hidden': 'true' });
   const btn = h('button', { class: 'recbtn', 'aria-label': 'Starta inspelning' }, h('i'));
-  const status = h('div', { class: 'hint', style: 'text-align:center', text: 'Tryck på den röda knappen för att börja' });
-  const level = new Float32Array(an.fftSize);
+  const status = h('div', { class: 'hint', style: 'text-align:center', text: 'Tryck på den röda knappen för att börja. Första gången frågar telefonen om lov att använda mikrofonen.' });
+  let level = null;
+  const setSession = t => { try { if (navigator.audioSession) navigator.audioSession.type = t; } catch (e) {} };
   const cleanup = () => {
     done = true; cancelAnimationFrame(raf);
     if (rec && rec.state !== 'inactive') { rec.onstop = null; rec.stop(); }
-    stream.getTracks().forEach(t => t.stop()); msrc.disconnect();
-    try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    if (msrc) msrc.disconnect();
+    setSession('playback');
   };
+  // Mikrofonen begärs direkt i knapptrycket, så att webbläsaren visar sin fråga om lov.
+  async function getMic() {
+    setSession('play-and-record'); // med ljudsessionen satt till 'playback' nekar iOS mikrofonen
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    if (ctx.state === 'suspended') await ctx.resume();
+    an = ctx.createAnalyser(); an.fftSize = 1024; level = new Float32Array(an.fftSize);
+    msrc = ctx.createMediaStreamSource(stream); msrc.connect(an);
+    mime = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'].find(t => MediaRecorder.isTypeSupported(t)) || '';
+    raf = requestAnimationFrame(tick);
+  }
   const tick = () => {
     if (done) return;
     an.getFloatTimeDomainData(level);
@@ -973,11 +1031,19 @@ async function openRecorder() {
     sheetCleanup = null; cleanup(); $('#sheetbg').hidden = true;
     await loadFile(file);
   }
-  btn.onclick = () => { if (rec && rec.state === 'recording') stop(); else start(); };
+  btn.onclick = async () => {
+    if (rec && rec.state === 'recording') { stop(); return; }
+    if (!stream) {
+      status.textContent = 'Väntar på lov att använda mikrofonen…';
+      try { await getMic(); }
+      catch (e) { console.error(e); setSession('playback'); stream = null; status.textContent = micError(e); return; }
+      if (done) { cleanup(); return; }
+    }
+    start();
+  };
   sheetCleanup = cleanup;
   openSheet(h('h2', { text: 'Spela in' }), time, meter, btn, status,
     h('button', { class: 'ghost', style: 'height:44px', text: 'Avbryt', onclick: closeSheet }));
-  raf = requestAnimationFrame(tick);
 }
 
 /* ============ Slumpa ============ */
